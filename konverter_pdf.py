@@ -1,43 +1,13 @@
 #!/usr/bin/env python3
 """
-Aplikasi Desktop Konverter PDF Rapi (PDF -> Word / Excel / PowerPoint)
+Aplikasi Web Streamlit: Konverter PDF Rapi (PDF -> Word / Excel / PowerPoint)
 Mengubah file PDF menjadi dokumen .docx, .xlsx, atau .pptx yang bersih dan mudah diedit.
-
-Dependensi (instal sekali lewat CMD/Terminal):
-    python -m pip install pdfplumber python-docx openpyxl python-pptx pypdfium2 pillow
-
-Jalankan aplikasi:
-    python konverter_pdf.py
 """
 
 import io
-import os
-import subprocess
-import sys
-import threading
+import zipfile
 from pathlib import Path
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-
-
-REQUIRED_PACKAGES = [
-    ("pdfplumber", "pdfplumber"),
-    ("docx", "python-docx"),
-    ("openpyxl", "openpyxl"),
-    ("pptx", "python-pptx"),
-    ("pypdfium2", "pypdfium2"),
-    ("PIL", "pillow"),
-]
-
-
-def cek_dependensi() -> list[str]:
-    kurang = []
-    for mod_name, pip_name in REQUIRED_PACKAGES:
-        try:
-            __import__(mod_name)
-        except ImportError:
-            kurang.append(pip_name)
-    return kurang
+import streamlit as st
 
 
 def bersihkan_sel(teks) -> str:
@@ -47,11 +17,10 @@ def bersihkan_sel(teks) -> str:
     return " ".join(baris)
 
 
-def konversi_ke_word(pdf_path: Path, out_path: Path, log_fn) -> None:
+def konversi_ke_word(pdf_bytes: bytes, log_fn) -> bytes:
     import pdfplumber
     import docx
     from docx.enum.table import WD_TABLE_ALIGNMENT
-    from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.oxml import OxmlElement, parse_xml
     from docx.oxml.ns import nsdecls, qn
     from docx.shared import Inches, Pt, RGBColor
@@ -114,14 +83,13 @@ def konversi_ke_word(pdf_path: Path, out_path: Path, log_fn) -> None:
     sec.left_margin = Inches(1.0)
     sec.right_margin = Inches(1.0)
 
-    with pdfplumber.open(str(pdf_path)) as pdf:
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         total = len(pdf.pages)
         for idx, page in enumerate(pdf.pages, start=1):
             log_fn(f"Memproses halaman {idx}/{total} ke Word...")
             tables = page.find_tables()
             table_bboxes = [t.bbox for t in tables]
 
-            # Ambil teks di luar area tabel agar tidak ganda
             def luar_tabel(obj):
                 x0 = obj.get("x0", 0)
                 top = obj.get("top", 0)
@@ -166,10 +134,12 @@ def konversi_ke_word(pdf_path: Path, out_path: Path, log_fn) -> None:
             if idx < total:
                 doc.add_page_break()
 
-    doc.save(str(out_path))
+    out_buf = io.BytesIO()
+    doc.save(out_buf)
+    return out_buf.getvalue()
 
 
-def konversi_ke_excel(pdf_path: Path, out_path: Path, satu_sheet: bool, log_fn) -> None:
+def konversi_ke_excel(pdf_bytes: bytes, satu_sheet: bool, log_fn) -> bytes:
     import pdfplumber
     import openpyxl
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -197,7 +167,7 @@ def konversi_ke_excel(pdf_path: Path, out_path: Path, satu_sheet: bool, log_fn) 
     ws_gabung = wb.create_sheet("Semua_Halaman") if satu_sheet else None
     baris_gabung = 1
 
-    with pdfplumber.open(str(pdf_path)) as pdf:
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
         total = len(pdf.pages)
         for idx, page in enumerate(pdf.pages, start=1):
             log_fn(f"Memproses halaman {idx}/{total} ke Excel...")
@@ -242,10 +212,12 @@ def konversi_ke_excel(pdf_path: Path, out_path: Path, satu_sheet: bool, log_fn) 
     if satu_sheet and ws_gabung is not None:
         rapikan_sheet(ws_gabung)
 
-    wb.save(str(out_path))
+    out_buf = io.BytesIO()
+    wb.save(out_buf)
+    return out_buf.getvalue()
 
 
-def konversi_ke_ppt(pdf_path: Path, out_path: Path, mode_gambar_hd: bool, log_fn) -> None:
+def konversi_ke_ppt(pdf_bytes: bytes, mode_gambar_hd: bool, log_fn) -> bytes:
     import pdfplumber
     import pypdfium2 as pdfium
     from pptx import Presentation
@@ -258,7 +230,7 @@ def konversi_ke_ppt(pdf_path: Path, out_path: Path, mode_gambar_hd: bool, log_fn
     blank_layout = prs.slide_layouts[6]
 
     if mode_gambar_hd:
-        pdf = pdfium.PdfDocument(str(pdf_path))
+        pdf = pdfium.PdfDocument(pdf_bytes)
         total = len(pdf)
         for idx, page in enumerate(pdf, start=1):
             log_fn(f"Merender halaman {idx}/{total} ke slide HD...")
@@ -282,7 +254,7 @@ def konversi_ke_ppt(pdf_path: Path, out_path: Path, mode_gambar_hd: bool, log_fn
             slide.shapes.add_picture(buf, kiri, atas, width=lebar, height=tinggi)
         pdf.close()
     else:
-        with pdfplumber.open(str(pdf_path)) as pdf:
+        with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
             total = len(pdf.pages)
             for idx, page in enumerate(pdf.pages, start=1):
                 log_fn(f"Memproses halaman {idx}/{total} ke PowerPoint...")
@@ -290,7 +262,6 @@ def konversi_ke_ppt(pdf_path: Path, out_path: Path, mode_gambar_hd: bool, log_fn
                 tables = page.extract_tables() or []
                 teks = (page.extract_text() or "").splitlines()
 
-                # Header slide
                 judul = teks[0].strip() if teks else f"Halaman {idx}"
                 tb_title = slide.shapes.add_textbox(Inches(0.6), Inches(0.35), Inches(12.1), Inches(0.65))
                 tf_title = tb_title.text_frame
@@ -341,185 +312,118 @@ def konversi_ke_ppt(pdf_path: Path, out_path: Path, mode_gambar_hd: bool, log_fn
                         p.font.size = Pt(14)
                         p.font.color.rgb = RGBColor(31, 41, 51)
 
-    prs.save(str(out_path))
-
-
-class AppKonverterPDF:
-    def __init__(self, root: tk.Tk) -> None:
-        self.root = root
-        self.root.title("Konverter PDF Rapi (Word / Excel / PowerPoint)")
-        self.root.geometry("620x460")
-        self.root.resizable(False, False)
-
-        self.file_paths: list[Path] = []
-        self.format_var = tk.StringVar(value="docx")
-        self.satu_sheet_var = tk.BooleanVar(value=False)
-        self.ppt_hd_var = tk.BooleanVar(value=False)
-        self.last_output_dir: Path | None = None
-
-        self._bangun_ui()
-
-    def _bangun_ui(self) -> None:
-        frame = ttk.Frame(self.root, padding=18)
-        frame.pack(fill="both", expand=True)
-
-        ttk.Label(
-            frame,
-            text="Konverter PDF ke Word, Excel, dan PowerPoint",
-            font=("Segoe UI", 13, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            frame,
-            text="Menghasilkan dokumen yang rapi, terstruktur, dan siap diedit.",
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(2, 12))
-
-        # Pilih file
-        file_box = ttk.LabelFrame(frame, text="1. Pilih File PDF (bisa lebih dari satu)", padding=10)
-        file_box.pack(fill="x", pady=(0, 10))
-
-        self.lbl_file = ttk.Label(file_box, text="Belum ada file dipilih", foreground="#4B5563")
-        self.lbl_file.pack(side="left", fill="x", expand=True)
-        ttk.Button(file_box, text="Pilih PDF...", command=self.pilih_file).pack(side="right")
-
-        # Pilih format
-        fmt_box = ttk.LabelFrame(frame, text="2. Pilih Format Tujuan", padding=10)
-        fmt_box.pack(fill="x", pady=(0, 10))
-
-        row_fmt = ttk.Frame(fmt_box)
-        row_fmt.pack(fill="x")
-        ttk.Radiobutton(row_fmt, text="Word (.docx)", variable=self.format_var, value="docx").pack(
-            side="left", padx=(0, 18)
-        )
-        ttk.Radiobutton(row_fmt, text="Excel (.xlsx)", variable=self.format_var, value="xlsx").pack(
-            side="left", padx=(0, 18)
-        )
-        ttk.Radiobutton(row_fmt, text="PowerPoint (.pptx)", variable=self.format_var, value="pptx").pack(
-            side="left"
-        )
-
-        # Opsi tambahan
-        opt_box = ttk.LabelFrame(frame, text="3. Opsi Kerapian", padding=10)
-        opt_box.pack(fill="x", pady=(0, 12))
-        ttk.Checkbutton(
-            opt_box,
-            text="Excel: Gabungkan semua halaman ke dalam 1 sheet",
-            variable=self.satu_sheet_var,
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            opt_box,
-            text="PowerPoint: Render halaman sebagai gambar HD (cocok untuk PDF hasil scan)",
-            variable=self.ppt_hd_var,
-        ).pack(anchor="w", pady=(4, 0))
-
-        # Tombol aksi
-        btn_row = ttk.Frame(frame)
-        btn_row.pack(fill="x", pady=(0, 10))
-        self.btn_konversi = ttk.Button(btn_row, text="Mulai Konversi", command=self.mulai_konversi)
-        self.btn_konversi.pack(side="left")
-        self.btn_folder = ttk.Button(
-            btn_row, text="Buka Folder Hasil", command=self.buka_folder, state="disabled"
-        )
-        self.btn_folder.pack(side="right")
-
-        # Progress & log
-        self.progress = ttk.Progressbar(frame, mode="indeterminate")
-        self.progress.pack(fill="x", pady=(0, 8))
-
-        self.txt_log = tk.Text(frame, height=6, state="disabled", font=("Consolas", 9))
-        self.txt_log.pack(fill="both", expand=True)
-
-    def tambah_log(self, pesan: str) -> None:
-        def _tulis():
-            self.txt_log.configure(state="normal")
-            self.txt_log.insert("end", pesan + "\n")
-            self.txt_log.see("end")
-            self.txt_log.configure(state="disabled")
-
-        self.root.after(0, _tulis)
-
-    def pilih_file(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Pilih File PDF",
-            filetypes=[("File PDF", "*.pdf")],
-        )
-        if paths:
-            self.file_paths = [Path(p) for p in paths]
-            if len(self.file_paths) == 1:
-                self.lbl_file.config(text=self.file_paths[0].name, foreground="#111827")
-            else:
-                self.lbl_file.config(text=f"{len(self.file_paths)} file PDF dipilih", foreground="#111827")
-
-    def buka_folder(self) -> None:
-        if self.last_output_dir and self.last_output_dir.exists():
-            if sys.platform.startswith("win"):
-                os.startfile(str(self.last_output_dir))
-            elif sys.platform == "darwin":
-                subprocess.run(["open", str(self.last_output_dir)], check=False)
-            else:
-                subprocess.run(["xdg-open", str(self.last_output_dir)], check=False)
-
-    def mulai_konversi(self) -> None:
-        kurang = cek_dependensi()
-        if kurang:
-            cmd = f"python -m pip install {' '.join(kurang)}"
-            messagebox.showerror(
-                "Pustaka Belum Lengkap",
-                f"Pustaka berikut belum terpasang:\n{', '.join(kurang)}\n\n"
-                f"Jalankan perintah ini di CMD/Terminal:\n{cmd}",
-            )
-            return
-
-        if not self.file_paths:
-            messagebox.showwarning("Belum Ada File", "Silakan pilih minimal satu file PDF terlebih dahulu.")
-            return
-
-        self.btn_konversi.config(state="disabled")
-        self.btn_folder.config(state="disabled")
-        self.progress.start(12)
-        threading.Thread(target=self._proses_worker, daemon=True).start()
-
-    def _proses_worker(self) -> None:
-        fmt = self.format_var.get()
-        berhasil = 0
-        try:
-            for pdf_path in self.file_paths:
-                out_path = pdf_path.with_name(f"{pdf_path.stem}_rapi.{fmt}")
-                self.tambah_log(f"Memulai: {pdf_path.name} -> {out_path.name}")
-                if fmt == "docx":
-                    konversi_ke_word(pdf_path, out_path, self.tambah_log)
-                elif fmt == "xlsx":
-                    konversi_ke_excel(pdf_path, out_path, self.satu_sheet_var.get(), self.tambah_log)
-                else:
-                    konversi_ke_ppt(pdf_path, out_path, self.ppt_hd_var.get(), self.tambah_log)
-                self.last_output_dir = out_path.parent
-                self.tambah_log(f"Selesai: {out_path}")
-                berhasil += 1
-
-            self.root.after(
-                0,
-                lambda: messagebox.showinfo(
-                    "Konversi Selesai",
-                    f"{berhasil} file berhasil dikonversi ke format .{fmt}!",
-                ),
-            )
-        except Exception as err:
-            self.tambah_log(f"ERROR: {err}")
-            self.root.after(0, lambda: messagebox.showerror("Gagal", f"Terjadi kesalahan:\n{err}"))
-        finally:
-            self.root.after(0, self._selesai_ui)
-
-    def _selesai_ui(self) -> None:
-        self.progress.stop()
-        self.btn_konversi.config(state="normal")
-        if self.last_output_dir:
-            self.btn_folder.config(state="normal")
+    out_buf = io.BytesIO()
+    prs.save(out_buf)
+    return out_buf.getvalue()
 
 
 def main() -> None:
-    root = tk.Tk()
-    AppKonverterPDF(root)
-    root.mainloop()
+    st.set_page_config(page_title="Konverter PDF Rapi", page_icon="📄", layout="centered")
+
+    st.title("Konverter PDF ke Word, Excel, dan PowerPoint")
+    st.caption("Menghasilkan dokumen yang rapi, terstruktur, dan siap diedit.")
+
+    # 1. Pilih file PDF
+    uploaded_files = st.file_uploader(
+        "1. Pilih File PDF (bisa lebih dari satu)",
+        type=["pdf"],
+        accept_multiple_files=True,
+    )
+
+    # 2. Pilih format tujuan
+    format_pilihan = st.radio(
+        "2. Pilih Format Tujuan",
+        options=["docx", "xlsx", "pptx"],
+        format_func=lambda x: {
+            "docx": "Word (.docx)",
+            "xlsx": "Excel (.xlsx)",
+            "pptx": "PowerPoint (.pptx)",
+        }[x],
+        horizontal=True,
+    )
+
+    # 3. Opsi tambahan
+    with st.expander("3. Opsi Kerapian", expanded=True):
+        satu_sheet = st.checkbox(
+            "Excel: Gabungkan semua halaman ke dalam 1 sheet",
+            value=False,
+            disabled=(format_pilihan != "xlsx"),
+        )
+        ppt_hd = st.checkbox(
+            "PowerPoint: Render halaman sebagai gambar HD (cocok untuk PDF hasil scan)",
+            value=False,
+            disabled=(format_pilihan != "pptx"),
+        )
+
+    mime_map = {
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    }
+
+    if st.button("Mulai Konversi", type="primary", use_container_width=True):
+        if not uploaded_files:
+            st.warning("Silakan unggah minimal satu file PDF terlebih dahulu.")
+            return
+
+        hasil_files: list[tuple[str, bytes]] = []
+        with st.status("Memproses konversi...", expanded=True) as status:
+            try:
+                for up_file in uploaded_files:
+                    stem = Path(up_file.name).stem
+                    out_name = f"{stem}_rapi.{format_pilihan}"
+                    st.write(f"Memulai: **{up_file.name}** -> `{out_name}`")
+                    pdf_bytes = up_file.read()
+
+                    if format_pilihan == "docx":
+                        out_bytes = konversi_ke_word(pdf_bytes, st.write)
+                    elif format_pilihan == "xlsx":
+                        out_bytes = konversi_ke_excel(pdf_bytes, satu_sheet, st.write)
+                    else:
+                        out_bytes = konversi_ke_ppt(pdf_bytes, ppt_hd, st.write)
+
+                    hasil_files.append((out_name, out_bytes))
+                    st.write(f"Selesai: `{out_name}`")
+
+                status.update(label="Konversi selesai!", state="complete", expanded=False)
+            except Exception as err:
+                status.update(label="Konversi gagal", state="error", expanded=True)
+                st.error(f"Terjadi kesalahan: {err}")
+                return
+
+        # Simpan hasil ke session_state agar tombol download tidak hilang saat diklik
+        st.session_state["hasil_konversi"] = hasil_files
+        st.session_state["format_hasil"] = format_pilihan
+
+    # Tampilkan tombol unduh jika hasil tersedia
+    if "hasil_konversi" in st.session_state and st.session_state["hasil_konversi"]:
+        hasil_files = st.session_state["hasil_konversi"]
+        fmt = st.session_state["format_hasil"]
+        st.success(f"{len(hasil_files)} file berhasil dikonversi ke format `.{fmt}`!")
+
+        if len(hasil_files) == 1:
+            nama_file, data_bytes = hasil_files[0]
+            st.download_button(
+                label=f"Unduh {nama_file}",
+                data=data_bytes,
+                file_name=nama_file,
+                mime=mime_map[fmt],
+                type="primary",
+                use_container_width=True,
+            )
+        else:
+            zip_buf = io.BytesIO()
+            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for nama_file, data_bytes in hasil_files:
+                    zf.writestr(nama_file, data_bytes)
+            st.download_button(
+                label=f"Unduh Semua ({len(hasil_files)} file .zip)",
+                data=zip_buf.getvalue(),
+                file_name=f"hasil_konversi_{fmt}.zip",
+                mime="application/zip",
+                type="primary",
+                use_container_width=True,
+            )
 
 
 if __name__ == "__main__":
